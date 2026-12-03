@@ -1305,9 +1305,8 @@ router.post('/', async (req, res) => {
 
     // Keep a copy in the teacher's private library so it can be assigned again
     // later (services/teacherLibrary.js). Never blocks or fails the create.
-    if (createdByRole === 'teacher' && creatorId) {
-      await saveToLibrary({ teacherId: creatorId, body: req.body, assignment: data });
-    }
+    const librarySaved = createdByRole === 'teacher' && creatorId
+      ? !!(await saveToLibrary({ teacherId: creatorId, body: req.body, assignment: data })) : undefined;
 
     // Notification V2 (runs alongside the legacy push + parent messages below).
     try {
@@ -1485,7 +1484,7 @@ router.post('/', async (req, res) => {
       }
     })();
 
-    return res.json(normalise(data));
+    return res.json({ ...normalise(data), ...(librarySaved === undefined ? {} : { librarySaved }) });
   } catch (err) {
     return res.status(500).json({ error: err.message });
   }

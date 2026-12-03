@@ -20,12 +20,17 @@ const NOT_CONTENT = new Set([
 ]);
 
 function contentFromBody(body) {
-  const out = {};
-  for (const [k, v] of Object.entries(body || {})) {
-    if (NOT_CONTENT.has(k) || v === undefined) continue;
-    out[k] = v;
-  }
-  return out;
+  return Object.fromEntries(Object.entries(body || {}).filter(([k, v]) => !NOT_CONTENT.has(k) && v !== undefined));
+}
+
+function contentFromAssignment(row) {
+  return {
+    title: row.title, subject: row.subject, chapter: row.chapter, grade: row.grade, curriculum: row.curriculum,
+    type: row.type, note: row.note, questions: row.questions, documentUrl: row.document_url, documentUrls: row.document_urls,
+    successCriteria: row.success_criteria, taskSteps: row.task_steps, quizQuestions: row.quiz_questions,
+    centralIdea: row.central_idea, linesOfInquiry: row.lines_of_inquiry, learnerProfile: row.learner_profile,
+    atlSkill: row.atl_skill, keyConcept: row.key_concept, interactiveQuiz: row.interactive_quiz, requireReasoning: row.require_reasoning,
+  };
 }
 
 // Same JSON whatever the key order, so equal content always hashes the same.
@@ -43,24 +48,40 @@ const hashContent = (content) => crypto.createHash('sha256').update(stableString
  * Keep a teacher-created assignment in their library (or count it again).
  * Never throws: the assignment itself was already created.
  */
-async function saveToLibrary({ teacherId, body, assignment }) {
+async function saveToLibrary({ teacherId, body, assignment, draft = false, recovering = false }) {
   if (!teacherId) return null;
   try {
     const content = contentFromBody(body);
     const contentHash = hashContent(content);
     const now = new Date().toISOString();
-    const { data: existing } = await supabase
+    const find = (column, value) => supabase
       .from('teacher_assignment_library')
       .select('id, times_assigned')
       .eq('teacher_id', teacherId)
-      .eq('content_hash', contentHash)
+      .eq(column, value)
       .maybeSingle();
-    if (existing) {
-      await supabase.from('teacher_assignment_library')
-        .update({ times_assigned: (existing.times_assigned || 1) + 1, last_assigned_at: now })
-        .eq('id', existing.id);
+    const count = async existing => {
+      if (!draft && !recovering) {
+        const { error } = await supabase.from('teacher_assignment_library')
+          .update({ times_assigned: (existing.times_assigned ?? 0) + 1, last_assigned_at: now })
+          .eq('id', existing.id).eq('teacher_id', teacherId);
+        if (error) throw error;
+      }
       return existing.id;
+    };
+    if (recovering && assignment) {
+      const source = await find('source_assignment_id', assignment.id);
+      if (source.error) throw source.error;
+      if (source.data) return source.data.id;
     }
+    if (assignment && /^[0-9a-f-]{36}$/i.test(String(body?.libraryItemId || ''))) {
+      const source = await find('id', body.libraryItemId);
+      if (source.error) throw source.error;
+      if (source.data) return await count(source.data);
+    }
+    const lookup = await find('content_hash', contentHash);
+    if (lookup.error) throw lookup.error;
+    if (lookup.data) return await count(lookup.data);
     const { data, error } = await supabase.from('teacher_assignment_library').insert({
       teacher_id: teacherId,
       title: String(content.title || assignment?.title || 'Untitled').trim(),
@@ -72,8 +93,13 @@ async function saveToLibrary({ teacherId, body, assignment }) {
       content,
       content_hash: contentHash,
       source_assignment_id: assignment?.id || null,
+      ...(draft ? { times_assigned: 0 } : {}),
       last_assigned_at: now,
     }).select('id').single();
+    if (error?.code === '23505') {
+      const concurrent = await find('content_hash', contentHash);
+      if (concurrent.data) return await count(concurrent.data);
+    }
     if (error) throw error;
     return data.id;
   } catch (err) {
@@ -82,7 +108,7 @@ async function saveToLibrary({ teacherId, body, assignment }) {
   }
 }
 
-const SUMMARY = 'id, title, type, subject, chapter, grade, curriculum, times_assigned, created_at, last_assigned_at';
+const SUMMARY = 'id, title, type, subject, chapter, grade, curriculum, times_assigned, created_at, last_assigned_at, description:content->>note';
 
 async function listLibrary(teacherId) {
   const { data, error } = await supabase
@@ -117,7 +143,18 @@ async function deleteLibraryItem(teacherId, id) {
   return (data || []).length > 0;
 }
 
+async function updateLibraryItem(teacherId, id, { title, note }) {
+  const current = await getLibraryItem(teacherId, id);
+  if (!current) return null;
+  const content = { ...current.content, title, note };
+  const { data, error } = await supabase.from('teacher_assignment_library')
+    .update({ title, content, content_hash: hashContent(content) })
+    .eq('id', id).eq('teacher_id', teacherId).select(SUMMARY).maybeSingle();
+  if (error) throw error;
+  return data;
+}
+
 module.exports = {
-  contentFromBody, stableStringify, hashContent,
-  saveToLibrary, listLibrary, getLibraryItem, deleteLibraryItem,
+  contentFromBody, contentFromAssignment, stableStringify, hashContent,
+  saveToLibrary, listLibrary, getLibraryItem, deleteLibraryItem, updateLibraryItem,
 };
